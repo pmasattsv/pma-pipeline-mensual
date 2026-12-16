@@ -1,0 +1,10 @@
+# Programacion de la publicacion mensual del pronostico PMA.
+# Se edita desde la web de GitHub (lapiz "Edit this file"); aplica desde la siguiente corrida.
+# Formato: CLAVE=NUMERO. Las lineas vacias y las que empiezan con # se ignoran.
+
+# Dia del mes en que se genera y publica el pronostico del mes siguiente (de 1 a 25).
+DIA_PUBLICACION=13
+
+# Dias de reintento despues del dia de publicacion. Solo se usan si ese dia NO se logro
+# publicar (falla tecnica, servidor del IDEAM caido, etc.). De 0 (sin reintentos) a 3.
+DIAS_REINTENTO=2

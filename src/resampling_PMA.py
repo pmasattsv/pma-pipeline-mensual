@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """
 PMA Early Warnings - Recomendacion agroclimatica estacional.
-Procesa UN mes objetivo: descarga el pronostico del IDEAM, lo cruza con el
+Procesa UN mes objetivo: toma el pronostico del IDEAM, lo cruza con el
 historico CHIRPS/AgERA5, genera productos por departamento y los publica en
-GeoServer (AClimate). En produccion lo invoca src/orquestador.py.
+GeoServer (AClimate). En produccion lo invoca src/orquestador.py, que ya
+descargo el archivo del IDEAM y decide con que emision se trabaja.
 
 Variables de entorno:
     PMA_MONTH, PMA_YEAR      (REQUERIDAS) mes y anio objetivo
+    PMA_IDEAM_FILE           ruta del NetCDF del IDEAM ya descargado (lo pasa el orquestador).
+                             Si no se define, el script lo descarga el mismo (uso local).
+    PMA_FUENTE_TEXTO         texto de la emision usada para el pie de los mapas
+                             (ej. "IDEAM, emisión de noviembre de 2026")
     PMA_DEPARTMENTS          lista separada por comas (default: Caquetá,Amazonas,Putumayo)
     PMA_K                    numero de anios analogos para la moda SPEI (default 3)
+    PMA_MIN_COBERTURA        fraccion minima de pixeles con dato del pronostico dentro de cada
+                             departamento para aceptar el archivo (default 0.5)
     PMA_SKIP_PUBLISH         "1" genera los productos pero NO publica en GeoServer
     PMA_IDEAM_BASE_URL       sobreescribe la URL base del IDEAM (pruebas / cambio de servidor)
     PMA_HTTP_RETRIES/BACKOFF reintentos y espera (s) de la descarga del IDEAM (default 4 / 20)
+    PMA_GEO_RETRIES/BACKOFF  reintentos y espera (s) de cada operacion con GeoServer (default 3 / 20)
     GEO_USER, GEO_PWD, GEO_URL, GEO_WORKSPACE      requeridas para publicar
     GEO_STORE_PREFIX, GEO_FILE_PREFIX              opcionales (default = GEO_WORKSPACE)
     PMA_GRANULE_TAG          sufijo opcional para el nombre de los granules
@@ -111,28 +119,55 @@ def union_geom(gdf):
 # ============================================================
 # 1. Pronostico IDEAM
 # ============================================================
-ideam_url = f"{IDEAM_BASE_URL}/ENSAMBLE_PREC_MENSUAL_{MONTH_STR}_{YEAR}.nc"
-print(f"Descargando pronostico IDEAM: {ideam_url}")
+ideam_file = os.environ.get("PMA_IDEAM_FILE", "").strip()
+if ideam_file:
+    # En produccion el orquestador ya descargo el archivo (y registro su procedencia).
+    if not os.path.exists(ideam_file):
+        raise SystemExit(f"ERROR: no existe PMA_IDEAM_FILE: {ideam_file}")
+    print(f"Leyendo pronostico IDEAM ya descargado: {ideam_file}")
+    with open(ideam_file, "rb") as _f:
+        ideam_bytes = _f.read()
+else:
+    ideam_url = f"{IDEAM_BASE_URL}/ENSAMBLE_PREC_MENSUAL_{MONTH_STR}_{YEAR}.nc"
+    print(f"Descargando pronostico IDEAM: {ideam_url}")
 
-_intentos = int(os.environ.get("PMA_HTTP_RETRIES", 4))
-_espera = int(os.environ.get("PMA_HTTP_BACKOFF", 20))
-r = None
-for _i in range(1, _intentos + 1):
-    try:
-        r = requests.get(ideam_url, timeout=180)
-        r.raise_for_status()
-        break
-    except Exception as _e:
-        print(f"  Intento {_i}/{_intentos} de descarga fallo: {_e}")
-        if _i == _intentos:
-            raise
-        time.sleep(_espera)
+    _intentos = int(os.environ.get("PMA_HTTP_RETRIES") or 4)
+    _espera = int(os.environ.get("PMA_HTTP_BACKOFF") or 20)
+    r = None
+    for _i in range(1, _intentos + 1):
+        try:
+            r = requests.get(ideam_url, timeout=180)
+            r.raise_for_status()
+            break
+        except Exception as _e:
+            print(f"  Intento {_i}/{_intentos} de descarga fallo: {_e}")
+            if _i == _intentos:
+                raise
+            time.sleep(_espera)
+    ideam_bytes = r.content
 
-nc = Dataset("inmemory.nc", memory=r.content)
-ds = xr.open_dataset(NetCDF4DataStore(nc)).rename({"latitude": "y", "longitude": "x"})
+try:
+    nc = Dataset("inmemory.nc", memory=ideam_bytes)
+    ds = xr.open_dataset(NetCDF4DataStore(nc))
+except Exception as _e:
+    raise SystemExit(f"ERROR: el archivo del IDEAM no se pudo abrir como NetCDF "
+                     f"({len(ideam_bytes)} bytes): {_e}")
+
+# Validacion de estructura: mejor un error claro que un mapa vacio.
+VAR_PRED = "Prediccion(mm)"
+_faltan = [c for c in ("latitude", "longitude") if c not in ds.coords and c not in ds.dims]
+if _faltan or VAR_PRED not in ds.data_vars:
+    raise SystemExit(f"ERROR: el archivo del IDEAM no tiene la estructura esperada. "
+                     f"Variables: {list(ds.data_vars)}; dimensiones: {dict(ds.sizes)}. "
+                     f"Se esperaba la variable '{VAR_PRED}' con latitude/longitude.")
+ds = ds.rename({"latitude": "y", "longitude": "x"})
 ds = ds.rio.set_spatial_dims(x_dim="x", y_dim="y", inplace=False)
 ds = ds.rio.write_crs("EPSG:4326", inplace=False)
-print(f"Pronostico cargado. Variables: {list(ds.data_vars)}")
+print(f"Pronostico cargado. Variables: {list(ds.data_vars)}; dimensiones: {dict(ds.sizes)}")
+if ds.attrs:
+    print("Atributos del archivo: " + "; ".join(f"{k}={str(v)[:60]}" for k, v in list(ds.attrs.items())[:12]))
+if int(ds[VAR_PRED].notnull().sum()) == 0:
+    raise SystemExit("ERROR: el pronostico del IDEAM no tiene ningun pixel con dato.")
 
 # ============================================================
 # 2. Historico
@@ -178,7 +213,41 @@ print("Limites cargados.")
 # 5. Control de calidad
 # ============================================================
 clim = precip.mean("time", skipna=True)
-pred = ds_clip["Prediccion(mm)"].clip(min=0)
+pred = ds_clip[VAR_PRED].clip(min=0)
+
+# El pronostico debe cubrir cada departamento: si el archivo llego incompleto o vacio
+# sobre la zona, se detiene aqui en vez de publicar un mapa en blanco.
+MIN_COBERTURA = float(os.environ.get("PMA_MIN_COBERTURA") or 0.5)
+
+
+def cobertura_valida(da, gdf):
+    """Fraccion (0 a 1) de pixeles con dato dentro del departamento; None si no se pudo calcular."""
+    try:
+        minx, miny, maxx, maxy = gdf.total_bounds
+        da_bb = da.astype("float32").rio.write_crs("EPSG:4326").rio.clip_box(
+            minx=minx, miny=miny, maxx=maxx, maxy=maxy)
+        dentro = geometry_mask(
+            [mapping(union_geom(gdf))],
+            out_shape=(da_bb.sizes["y"], da_bb.sizes["x"]),
+            transform=da_bb.rio.transform(), invert=True, all_touched=False)
+        valores = np.squeeze(da_bb.values)
+        if valores.shape != dentro.shape or not dentro.any():
+            return None
+        return float((np.isfinite(valores) & dentro).sum() / dentro.sum())
+    except Exception as _e:
+        print(f"  (no se pudo calcular la cobertura: {_e})")
+        return None
+
+
+for dept in DEPARTMENTS:
+    _cob = cobertura_valida(pred, depts[dept])
+    if _cob is None:
+        continue
+    print(f"Cobertura del pronostico en {dept}: {100 * _cob:.1f}% de los pixeles con dato")
+    if _cob < MIN_COBERTURA:
+        raise SystemExit(f"ERROR: el pronostico del IDEAM solo cubre el {100 * _cob:.1f}% de {dept} "
+                         f"(minimo {100 * MIN_COBERTURA:.0f}%). El archivo parece incompleto; no se publica.")
+
 pred_qc = xr.where(pred > QC_UPPER_FACTOR * clim, QC_CAP_FACTOR * clim, pred)
 
 changed = (pred_qc != pred) & pred.notnull()
@@ -309,6 +378,17 @@ def plot_boundary(ax, gdf):
 FUENTE = ("Fuente: Generado a partir de CHIRPS y AgERA5. "
           "L\u00edmite: Divisi\u00f3n departamental, Natural Earth a 10m.")
 
+# Emision del IDEAM con la que se genero el mapa (la informa el orquestador).
+# Va en una linea pequena sobre el marco, para no tapar el mapa ni la escala.
+FUENTE_PRONOSTICO = os.environ.get("PMA_FUENTE_TEXTO", "").strip()
+
+
+def add_fuente_pronostico(ax):
+    if FUENTE_PRONOSTICO:
+        ax.text(0.0, 1.012, f"Pron\u00f3stico de precipitaci\u00f3n: {FUENTE_PRONOSTICO}",
+                transform=ax.transAxes, fontsize=5.5, va="bottom", ha="left", color="0.15")
+
+
 # Colormap cambio porcentual
 cmap_div = LinearSegmentedColormap.from_list(
     "cambio_pct",
@@ -386,6 +466,7 @@ for dept in DEPARTMENTS:
     ax.set_title("")
     ax.set_xlabel("Longitud (\u00b0)"); ax.set_ylabel("Latitud (\u00b0)")
     ax.text(0.01, 0.01, FUENTE, transform=ax.transAxes, fontsize=5.5, va="bottom")
+    add_fuente_pronostico(ax)
     plt.tight_layout()
     png_chg = os.path.join(OUTPUT_DIR, f"mapa_cambio_pct_{PERIOD_TAG}_{slug}.png")
     plt.savefig(png_chg, dpi=400, bbox_inches="tight")
@@ -405,6 +486,7 @@ for dept in DEPARTMENTS:
     ax.set_title("")
     ax.set_xlabel("Longitud (\u00b0)"); ax.set_ylabel("Latitud (\u00b0)")
     ax.text(0.01, 0.01, FUENTE, transform=ax.transAxes, fontsize=5.5, va="bottom")
+    add_fuente_pronostico(ax)
     plt.tight_layout()
     png_riesgo = os.path.join(OUTPUT_DIR, f"mapa_riesgo_clima_{PERIOD_TAG}_{slug}.png")
     plt.savefig(png_riesgo, dpi=400, bbox_inches="tight")
@@ -488,8 +570,24 @@ print("\n" + "=" * 75)
 print(f"Conectando a GeoServer | workspace: {ws_name}")
 print("=" * 75)
 
+_geo_intentos = int(os.environ.get("PMA_GEO_RETRIES") or 3)
+_geo_espera = int(os.environ.get("PMA_GEO_BACKOFF") or 20)
+
+
+def con_reintentos(descripcion, funcion):
+    """Ejecuta funcion(); si falla la reintenta (fallas momentaneas de red o de GeoServer)."""
+    for intento in range(1, _geo_intentos + 1):
+        try:
+            return funcion()
+        except Exception as e:
+            print(f"  {descripcion}: intento {intento}/{_geo_intentos} fallo: {e}")
+            if intento == _geo_intentos:
+                raise
+            time.sleep(_geo_espera)
+
+
 catalog = Catalog(gs_url, username=cred["GEO_USER"], password=cred["GEO_PWD"])
-workspace = catalog.get_workspace(ws_name)
+workspace = con_reintentos("conexion a GeoServer", lambda: catalog.get_workspace(ws_name))
 if not workspace:
     raise SystemExit(f"ERROR: workspace no encontrado: {ws_name}")
 
@@ -516,7 +614,10 @@ for var, slug, folder in granules:
     with ZipFile(zip_path, "w") as z:
         z.write(tifs[0], os.path.basename(tifs[0]))
     store = stores[(var, slug)]
-    catalog.harvest_uploadgranule(zip_path, store)   # lanza UploadError si GeoServer no responde 202
+    # harvest_uploadgranule lanza UploadError si GeoServer no responde 202; se reintenta
+    # para no dejar el mes publicado a medias por una falla momentanea.
+    con_reintentos(f"harvest {os.path.basename(tifs[0])}",
+                   lambda: catalog.harvest_uploadgranule(zip_path, store))
     publicados += 1
     print(f"  OK harvest {os.path.basename(tifs[0])} -> {store.name}")
 
