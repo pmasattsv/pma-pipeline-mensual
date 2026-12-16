@@ -1,38 +1,98 @@
-name: PMA - Produccion (diario del 8 al 27, publica el mes siguiente)
+name: PMA - Produccion (mensual, publica el mes siguiente)
 
 on:
   schedule:
-    # A diario del dia 8 al 27, 06:00 hora Colombia (11:00 UTC).
-    # Poll diario: publica el mes siguiente apenas el IDEAM libere la corrida del mes.
-    - cron: "0 11 8-27 * *"
+    # El workflow se despierta TODOS los dias a las 00:17 hora Colombia (05:17 UTC) solo para
+    # revisar, en segundos, si hoy toca publicar. El DIA DE PUBLICACION NO SE CAMBIA AQUI:
+    # se cambia en config/programacion.txt (DIA_PUBLICACION).
+    # Va de madrugada y fuera del minuto :00 porque GitHub puede arrancar las corridas
+    # programadas con varias horas de retraso; asi la corrida cae dentro del dia configurado.
+    - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
       skip_publish:
-        description: "Modo prueba: genera mapas SIN publicar, sin tocar el estado y sin correos (1=si, 0=no)"
-        required: false
-        default: "0"
+        description: "Modo prueba: genera mapas y textos de correo SIN publicar, sin tocar el estado y sin enviar correos"
+        type: boolean
+        default: false
+      fuente:
+        description: "Pronostico del IDEAM a usar. auto = emision del mes si ya existe; si no, la del mes anterior"
+        type: choice
+        options:
+          - auto
+          - solo_del_mes
+        default: auto
+      forzar:
+        description: "Volver a publicar aunque el mes ya este publicado en este ciclo (reenvia el correo)"
+        type: boolean
+        default: false
       base_month:
         description: "Mes base 1-12 (vacio = mes actual). Se genera el mes siguiente."
         required: false
       base_year:
         description: "Anio base (vacio = anio actual)"
         required: false
-      require_fresh:
-        description: "Exigir corrida del mes segun fecha de subida (1=si, 0=no; vacio=1)"
-        required: false
 
 permissions:
-  contents: write        # commit de estado + bitacora (mantiene activo el cron)
+  contents: write        # commit de estado + bitacora
 
 concurrency:
   group: pma-produccion
   cancel-in-progress: false
 
+env:
+  PMA_N_MESES: "1"
+
 jobs:
-  produccion:
+  # ------------------------------------------------------------------
+  # Chequeo diario (segundos): hoy toca publicar?
+  # Corre "produccion" solo el dia configurado, en sus dias de reintento si no se logro
+  # publicar, o cuando se lanza a mano (Run workflow).
+  # ------------------------------------------------------------------
+  programacion:
+    name: Revisar si hoy toca publicar
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      correr: ${{ steps.prog.outputs.correr }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # GitHub desactiva los workflows programados de un repositorio publico cuando pasan
+      # 60 dias sin actividad. Cada publicacion mensual ya deja un commit (estado + bitacora),
+      # asi que normalmente hay movimiento cada ~30 dias. Este paso es el respaldo: si aun
+      # asi el ultimo commit tiene 45 dias o mas (un mes sin publicar, por ejemplo), deja un
+      # commit de "keepalive" en la bitacora. En meses normales no hace nada.
+      - name: Mantener activo el cron (keepalive solo si hace falta)
+        if: github.event_name == 'schedule'
+        run: |
+          dias=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "Ultimo commit del repositorio: hace ${dias} dias (keepalive a partir de 45)."
+          if [ "${dias}" -ge 45 ]; then
+            git config user.name  "pma-bot"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            mkdir -p logs
+            echo "$(date -u +'%Y-%m-%dT%H:%M:%SZ') | keepalive | ${dias} dias sin actividad en el repo | run=${GITHUB_RUN_ID}" >> logs/corridas.log
+            git add logs/corridas.log
+            git commit -m "keepalive: ${dias} dias sin actividad en el repo"
+            git push || echo "::warning::No se pudo hacer push del keepalive; se intenta de nuevo en el chequeo de manana."
+          fi
+
+      - name: Leer config/programacion.txt y el estado
+        id: prog
+        run: python3 src/programacion.py
+
+  # ------------------------------------------------------------------
+  # Generacion y publicacion del pronostico del mes siguiente
+  # ------------------------------------------------------------------
+  produccion:
+    name: Generar y publicar
+    needs: programacion
+    if: needs.programacion.outputs.correr == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     env:
-      MODO_PRUEBA: ${{ github.event.inputs.skip_publish == '1' }}
+      MODO_PRUEBA: ${{ github.event.inputs.skip_publish == 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -49,10 +109,12 @@ jobs:
                   continue
               (ok if re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", c) else malos).append(c)
           if malos:
-              sys.exit(f"Correos invalidos en config/destinatarios.txt: {malos}")
+              # Una linea mal escrita no debe frenar la publicacion del mes: se ignora y se avisa.
+              print(f"::warning::Se ignoran {len(malos)} linea(s) invalida(s) de config/destinatarios.txt: {malos}", file=sys.stderr)
           if not ok:
               sys.exit("config/destinatarios.txt no tiene ningun correo valido.")
           print("to=" + ", ".join(dict.fromkeys(ok)))
+          print(f"invalidos={len(malos)}")
           PY
 
       - name: Configurar Python
@@ -77,47 +139,57 @@ jobs:
           GEO_STORE_PREFIX: ${{ secrets.GEO_STORE_PREFIX }}
           GEO_FILE_PREFIX:  ${{ secrets.GEO_FILE_PREFIX }}
           PMA_DEPARTMENTS: "Caquetá,Amazonas,Putumayo"
-          PMA_N_MESES: "1"
-          PMA_BASE_MONTH: ${{ github.event.inputs.base_month }}
-          PMA_BASE_YEAR:  ${{ github.event.inputs.base_year }}
-          PMA_REQUIRE_FRESH: ${{ github.event.inputs.require_fresh }}
+          PMA_BASE_MONTH:   ${{ github.event.inputs.base_month }}
+          PMA_BASE_YEAR:    ${{ github.event.inputs.base_year }}
+          PMA_FUENTE:       ${{ github.event.inputs.fuente }}
+          PMA_FORZAR:       ${{ github.event.inputs.forzar }}
           PMA_SKIP_PUBLISH: ${{ github.event.inputs.skip_publish }}
         run: python orquestador.py
 
-      - name: Preparar correos
+      - name: Preparar correos y resumen
         id: res
         if: always()
         env:
-          MODO_PRUEBA: ${{ env.MODO_PRUEBA }}
+          DESTINATARIOS:  ${{ steps.dest.outputs.to }}
+          DEST_INVALIDOS: ${{ steps.dest.outputs.invalidos }}
         run: python3 src/notificaciones.py
 
       - name: Guardar salidas como artefacto
         if: always()
         uses: actions/upload-artifact@v6
         with:
+          # Incluye mapas, GeoTIFF, el NetCDF del IDEAM que se uso (outputs/insumos) y la
+          # vista previa de los correos (outputs/correos).
           name: pma-prod-${{ steps.res.outputs.periodo }}-${{ github.run_id }}
           path: outputs/**
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 90
 
-      - name: Commit de estado + bitacora (keepalive)
+      - name: Commit de estado + bitacora
         if: always() && env.MODO_PRUEBA != 'true'
+        env:
+          PERIODO:    ${{ steps.res.outputs.periodo }}
+          PUBLICADOS: ${{ steps.res.outputs.publicados }}
+          ERRORES:    ${{ steps.res.outputs.errores }}
+          FUENTE:     ${{ steps.res.outputs.fuente }}
         run: |
           git config user.name  "pma-bot"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           mkdir -p logs state
-          echo "$(date -u +'%Y-%m-%dT%H:%M:%SZ') | ciclo=${{ steps.res.outputs.periodo }} | publicados=${{ steps.res.outputs.publicados }} | errores=${{ steps.res.outputs.errores }} | run=${{ github.run_id }}" >> logs/corridas.log
+          echo "$(date -u +'%Y-%m-%dT%H:%M:%SZ') | ciclo=${PERIODO} | publicados=${PUBLICADOS} | errores=${ERRORES} | run=${GITHUB_RUN_ID} | fuente=${FUENTE}" >> logs/corridas.log
           git add logs/corridas.log state/ 2>/dev/null || true
-          git commit -m "run: ${{ steps.res.outputs.periodo }} (pub=${{ steps.res.outputs.publicados }}, err=${{ steps.res.outputs.errores }})" || { echo "Sin cambios que commitear"; exit 0; }
+          git commit -m "run: ${PERIODO} (pub=${PUBLICADOS}, err=${ERRORES})" || { echo "Sin cambios que commitear"; exit 0; }
           for i in 1 2 3; do
             git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push && exit 0
             echo "Push fallo (intento $i/3); reintentando en 10 s..."; sleep 10
           done
           echo "::error::No se pudo hacer push de la bitacora tras 3 intentos"; exit 1
 
+      # La accion de correo es de un tercero y recibe MAIL_PASSWORD: se fija a un commit exacto
+      # (el del tag v4) para que no cambie sin que lo decidamos.
       - name: Correo de pronostico publicado
         if: always() && steps.orq.outcome == 'success' && steps.res.outputs.publicados != '0' && env.MODO_PRUEBA != 'true'
-        uses: dawidd6/action-send-mail@v4
+        uses: dawidd6/action-send-mail@611879133a9569642c41be66f4a323286e9b8a3b   # v4
         with:
           server_address: smtp.gmail.com
           server_port: 465
@@ -130,9 +202,9 @@ jobs:
           body: ${{ steps.res.outputs.cuerpo_ok }}
           attachments: outputs/mapa_*.png
 
-      - name: Correo de publicacion retrasada (error, una vez por ciclo)
+      - name: Correo de publicacion retrasada (una vez por ciclo)
         if: always() && steps.res.outputs.notificar_error == 'true' && steps.dest.outputs.to != ''
-        uses: dawidd6/action-send-mail@v4
+        uses: dawidd6/action-send-mail@611879133a9569642c41be66f4a323286e9b8a3b   # v4
         with:
           server_address: smtp.gmail.com
           server_port: 465
@@ -144,9 +216,9 @@ jobs:
           subject: ${{ steps.res.outputs.asunto_retraso }}
           body: ${{ steps.res.outputs.cuerpo_retraso }}
 
-      - name: Correo de pronostico no disponible (fin de ventana, una vez por ciclo)
+      - name: Correo de pronostico no disponible (se agotaron los intentos, una vez por ciclo)
         if: always() && steps.res.outputs.notificar_alerta == 'true' && steps.dest.outputs.to != ''
-        uses: dawidd6/action-send-mail@v4
+        uses: dawidd6/action-send-mail@611879133a9569642c41be66f4a323286e9b8a3b   # v4
         with:
           server_address: smtp.gmail.com
           server_port: 465
