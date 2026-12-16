@@ -1,4 +1,19 @@
 {
-  "ciclo": "2026-12",
-  "publicados": []
+  "avisos": {},
+  "publicaciones": {
+    "2027-01": {
+      "archivo": "ENSAMBLE_PREC_MENSUAL_01_2027.nc",
+      "bytes": 14106249,
+      "ciclo": "2026-12",
+      "emision": "2026-11",
+      "mes_de_la_emision": 2,
+      "publicado_utc": "2026-12-16T21:33:52Z",
+      "run_id": "49910172328",
+      "sha256": "5be2d66ba0cede56c829ca899b24ca78445fe8aab72cc2dee322094bb1a24063",
+      "subido_ideam_utc": "2026-11-09T08:22:17Z",
+      "tipo": "anterior",
+      "url": "https://bart.ideam.gov.co/wrfideam/new_modelo/CPT/netcdf/PREC/ENSAMBLE_PREC_MENSUAL_01_2027.nc"
+    }
+  },
+  "version": 2
 }

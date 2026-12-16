@@ -49,3 +49,4 @@
 2026-12-15T08:10:55Z | ciclo=2026-12 | publicados=0 | errores=0 | run=49494768332
 2026-12-16T04:55:24Z | ciclo=2026-12 | publicados=0 | errores=0 | run=49722039301
 2026-12-16T20:07:34Z | ciclo=2026-12 | publicados=0 | errores=0 | run=49892848252
+2026-12-16T21:33:55Z | ciclo=2026-12 | publicados=1 | errores=0 | run=49910172328 | fuente=ENSAMBLE_PREC_MENSUAL_01_2027.nc emision=2026-11 (respaldo: emision anterior)
