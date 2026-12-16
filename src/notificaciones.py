@@ -169,7 +169,7 @@ En los adjuntos encontrará dos mapas por departamento:
 
 • Cambio porcentual de la precipitación: compara la lluvia pronosticada para el mes con el promedio histórico de ese mismo mes. Los valores negativos (tonos naranja y rojo) indican menos lluvia de lo normal; los positivos (tonos verde y azul), más lluvia de lo normal.
 
-• Riesgo climático: clasifica cada zona como Verano (seco), Normal o Invierno (húmedo), a partir de los años del registro histórico cuyo comportamiento de lluvia fue más parecido al pronosticado.
+• Riesgo agroclimático: clasifica cada zona como Verano (seco), Normal o Invierno (húmedo), a partir de los años del registro histórico cuyo comportamiento de lluvia fue más parecido al pronosticado.
 
 Estos mapas son una orientación para la planificación y deben usarse junto con la información local y los boletines oficiales.
 
